@@ -79,6 +79,94 @@ resource "aws_nat_gateway" "this" {
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.this.id
 
+  azs             = var.availability_zones
+  public_subnets  = { for i, cidr in var.public_subnet_cidrs : local.azs[i] => cidr }
+  private_subnets = { for i, cidr in var.private_subnet_cidrs : local.azs[i] => cidr }
+  nat_count       = var.create_nat_gateway ? 1 : 0
+}
+
+# The availability zones are passed in rather than read from a data source, so
+# the plan cannot change shape when AWS adds a zone to the region.
+check "subnet_counts_match_zones" {
+  assert {
+    condition = (
+      length(var.public_subnet_cidrs) == length(var.availability_zones) &&
+      length(var.private_subnet_cidrs) == length(var.availability_zones)
+    )
+    error_message = "public_subnet_cidrs and private_subnet_cidrs need exactly one CIDR per availability zone."
+  }
+}
+
+resource "aws_vpc" "this" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+
+  tags = merge(var.tags, { Name = "${var.name}-vpc" })
+}
+
+# The default security group cannot be deleted, so it is emptied and labelled
+# instead. Anything that lands in it gets no traffic at all.
+resource "aws_default_security_group" "this" {
+  vpc_id = aws_vpc.this.id
+  tags   = merge(var.tags, { Name = "${var.name}-default-sg-unused" })
+}
+
+resource "aws_subnet" "public" {
+  for_each = local.public_subnets
+
+  vpc_id                  = aws_vpc.this.id
+  cidr_block              = each.value
+  availability_zone       = each.key
+  map_public_ip_on_launch = false
+
+  tags = merge(var.tags, {
+    Name = "${var.name}-public-${each.key}"
+    Tier = "public"
+  })
+}
+
+resource "aws_subnet" "private" {
+  for_each = local.private_subnets
+
+  vpc_id            = aws_vpc.this.id
+  cidr_block        = each.value
+  availability_zone = each.key
+
+  tags = merge(var.tags, {
+    Name = "${var.name}-private-${each.key}"
+    Tier = "private"
+  })
+}
+
+resource "aws_internet_gateway" "this" {
+  vpc_id = aws_vpc.this.id
+  tags   = merge(var.tags, { Name = "${var.name}-igw" })
+}
+
+resource "aws_eip" "nat" {
+  count  = local.nat_count
+  domain = "vpc"
+
+  tags       = merge(var.tags, { Name = "${var.name}-nat-eip" })
+  depends_on = [aws_internet_gateway.this]
+}
+
+# One NAT gateway, not one per AZ: cheaper, and a single point of failure that
+# is documented in the README instead of being hidden.
+resource "aws_nat_gateway" "this" {
+  count = local.nat_count
+
+  allocation_id = aws_eip.nat[0].id
+  subnet_id     = values(aws_subnet.public)[0].id
+
+  tags       = merge(var.tags, { Name = "${var.name}-nat" })
+  depends_on = [aws_internet_gateway.this]
+}
+
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.this.id
+
   route {
     cidr_block = "0.0.0.0/0"
     gateway_id = aws_internet_gateway.this.id
@@ -120,7 +208,8 @@ resource "aws_cloudwatch_log_group" "flow_logs" {
   count = var.enable_flow_logs ? 1 : 0
 
   name              = "/aws/vpc/${var.name}-flow-logs"
-  retention_in_days = 30
+  retention_in_days = 365
+  kms_key_id        = var.kms_key_arn
 
   tags = merge(var.tags, { Name = "${var.name}-flow-logs" })
 }
