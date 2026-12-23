@@ -1,0 +1,26 @@
+# Terraform local state and cache: never commit these.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+crash.log
+crash.*.log
+
+# Local variable files that could hold secrets. The committed
+# terraform.tfvars files hold only non-secret network CIDRs.
+*.auto.tfvars
+*.auto.tfvars.json
+secrets.tfvars
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# CLI config and saved plans.
+.terraformrc
+terraform.rc
+*.tfplan
+plan.out
+
+# .terraform.lock.hcl is committed on purpose: it pins provider versions
+# and checksums for everyone, including CI.
