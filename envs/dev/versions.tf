@@ -19,4 +19,4 @@ terraform {
     region       = "eu-west-1"
     bucket       = "REPLACE_WITH_STATE_BUCKET"
   }
-    }
+}
