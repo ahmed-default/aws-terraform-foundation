@@ -29,15 +29,19 @@ jobs:
         run: terraform fmt -check -recursive -diff
 
   validate:
-    name: validate (${{ matrix.env }})
+    name: validate (${{ matrix.path }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        env: [dev, prod]
+        path:
+          - envs/dev
+          - envs/prod
+          - modules/network
+          - modules/s3-bucket
     defaults:
       run:
-        working-directory: envs/${{ matrix.env }}
+        working-directory: ${{ matrix.path }}
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
@@ -51,6 +55,11 @@ jobs:
   tflint:
     name: tflint
     runs-on: ubuntu-latest
+    env:
+      # tflint --init fetches the ruleset plugins from the GitHub API, which is
+      # rate limited hard when anonymous. The token is the workflow's own, read
+      # only, and never printed.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: terraform-linters/setup-tflint@v4
