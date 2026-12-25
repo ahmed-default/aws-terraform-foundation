@@ -37,6 +37,7 @@ jobs:
         path:
           - envs/dev
           - envs/prod
+          - bootstrap
           - modules/network
           - modules/s3-bucket
     defaults:
