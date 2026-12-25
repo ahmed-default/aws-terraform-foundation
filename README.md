@@ -2,8 +2,10 @@
 
 Production-shaped AWS infrastructure in Terraform: a modular VPC, a hardened S3
 bucket module meant to hold the state the rest of the tree will use, two
-environments from the same network module, remote state with locking, and a CI
-pipeline that formats, validates, lints and security-scans every push.
+environments from the same network module, remote state with locking, a
+once-per-account `bootstrap/` root that describes the state bucket and the
+GitHub OIDC deploy role, and a CI pipeline that formats, validates, lints and
+security-scans every push.
 
 **Nothing here has ever been applied to a real AWS account, and there are no AWS
 credentials anywhere in the repo.** That is deliberate: the code is written and
@@ -21,7 +23,10 @@ are not.
 | `modules/s3-bucket` | **Validated, not applied.** It is its own entry in the `validate` matrix, so `terraform validate` checks it on every push, and `tflint` and `checkov` scan it with the rest of the tree. Two checkov checks are skipped on purpose (replication, event notifications) and the reasons are in the module. No bucket exists in any account. |
 | `terraform plan` against AWS | **Not run.** A plan needs credentials or a local AWS endpoint; this project has neither. `validate` proves the configuration is coherent, not that AWS will accept it. |
 | `terraform apply` | **Never run**, on purpose. |
-| Remote state bucket and lock | **Designed, not created.** `modules/s3-bucket` describes the bucket and is validated in CI; `bootstrap/` (next session) will create it. Until then the backend block carries a placeholder name. |
+| Remote state bucket and lock | **Described, not created.** `modules/s3-bucket` describes the bucket and `bootstrap/` creates it from that module; both are validated in CI and no bucket exists in any account. Until one does, the backend blocks carry a placeholder name. |
+| `bootstrap/` state bucket | **Validated, not created.** The root calls `modules/s3-bucket`, so the bucket that holds state is the same hardened bucket described above. It is its own entry in the `validate` matrix, and `tflint` and `checkov` scan it with the rest of the tree. No bucket exists in any account. |
+| `bootstrap/` GitHub OIDC provider and deploy role | **Written, never created.** Both are ordinary Terraform resources that validate, lint and scan clean, and neither exists in any account. The trust policy has never been exercised by a real workflow, so "CI can assume this role" is a design, not a fact. |
+| Deploy role permissions | **Designed, never exercised.** The policy is written from the resources the environment roots actually manage today, with the two wildcards the EC2 API forces and `PassRole` narrowed to the flow-log service. Whether it is exactly enough, or exactly too much, is what a first real `plan` decides. |
 
 The honest summary: this is code that is structurally sound and lint-clean, and
 it has never touched an AWS API. A `plan` against a real account is the first
@@ -31,6 +36,8 @@ thing to run when credentials exist.
 
 ```
 .
+├── bootstrap/              once-per-account root: the state bucket, the GitHub
+│                           OIDC provider, the deploy role CI would assume
 ├── modules/
 │   ├── network/            reusable VPC module: subnets, IGW, optional NAT,
 │   │                       route tables, flow logs, empty default SG
@@ -94,13 +101,14 @@ terraform init \
 ```
 
 The bucket, its versioning, its public-access block and the GitHub OIDC deploy
-role belong in a `bootstrap/` root that runs once per account. That is the next
-piece of work, not something faked here.
+role are described in `bootstrap/`, the root that runs once per account. It is
+written and validated, never applied; the section below says exactly what that
+means.
 
 **No static credentials.** The provider block has no `access_key`. Locally it
-picks up an SSO profile; in CI it would assume a role through GitHub OIDC. No
-secret is committed, and `.gitignore` keeps `*.tfstate`, plans and `secrets.tfvars`
-out of the repo.
+picks up an SSO profile; in CI it would assume the role in `bootstrap/` through
+GitHub OIDC. No secret is committed, and `.gitignore` keeps `*.tfstate`, plans
+and `secrets.tfvars` out of the repo.
 
 **The state bucket is a module, not a README instruction.** `modules/s3-bucket`
 exists so the bucket that will hold state is described in code with defaults that
@@ -127,12 +135,56 @@ the account, not for a zero-cost module. Everything else checkov tests here
 passes, including the KMS check, which the module satisfies by construction when
 a key is supplied.
 
+## bootstrap/: the once-per-account root
+
+`bootstrap/` is the root that has to exist before any other root can keep
+remote state, and the only one meant to be run by a person instead of by CI:
+
+- **The state bucket.** It calls `modules/s3-bucket`, so the bucket that holds
+  state is the same hardened bucket the module documents: versioning on,
+  encrypted, public access blocked, ACLs off, `force_destroy` false.
+- **The GitHub OIDC provider.** One per account. It is what lets a workflow
+  exchange a short-lived token signed by GitHub for AWS credentials, so no
+  long-lived access key exists anywhere in this repo.
+- **The deploy role.** Trusted only for
+  `repo:<owner>/<name>:ref:refs/heads/main`, with `aud` pinned to
+  `sts.amazonaws.com`, so a pull request and every other GitHub repository are
+  refused without a second rule. Its policy covers the state bucket, the VPC
+  plumbing `modules/network` creates, the flow-log log group and role that
+  module builds, and a `PassRole` that only works for
+  `vpc-flow-logs.amazonaws.com`.
+
+```bash
+cd bootstrap
+terraform init
+terraform apply \
+  -var="state_bucket_name=platform-tfstate-<account-id>-eu-west-1" \
+  -var="github_repository=ahmed-default/aws-terraform-foundation"
+terraform output backend_config
+```
+
+Three things are deliberately not done here:
+
+- **No hardcoded OIDC thumbprint.** AWS derives it for GitHub's well-known
+  provider. A thumbprint copied from a blog post or from memory is a value
+  nothing in this repository can check, and it goes stale when GitHub rotates
+  its certificate chain.
+- **No remote backend for `bootstrap/` itself.** It creates the bucket the other
+  roots use, so it cannot keep its state there on the first run. Its state is
+  local and git-ignored, and should be copied somewhere safe after the first
+  apply; losing it means importing two resources, not rebuilding anything.
+- **No OIDC step in the workflow yet.** A workflow that assumed the deploy role
+  would fail today, because the role does not exist: there is no AWS account
+  behind this repo. Adding the step before the role exists would turn a green
+  pipeline red to demonstrate something that has never run.
+
 ## Run it locally
 
 ```bash
 terraform fmt -recursive -check
 cd envs/dev && terraform init -backend=false && terraform validate && cd ../..
 cd envs/prod && terraform init -backend=false && terraform validate && cd ../..
+cd bootstrap && terraform init -backend=false && terraform validate && cd ..
 for m in modules/*/; do (cd "$m" && terraform init -backend=false && terraform validate); done
 tflint --init && tflint --recursive
 ```
@@ -144,8 +196,9 @@ otherwise.
 ## CI
 
 Every push runs four jobs: `fmt` (`terraform fmt -check`), `validate` (one
-matrix entry per root and per module: `envs/dev`, `envs/prod`, `modules/network`,
-`modules/s3-bucket`, each with `init -backend=false` then `validate`), `tflint`
+matrix entry per root and per module: `envs/dev`, `envs/prod`, `bootstrap`,
+`modules/network`, `modules/s3-bucket`, each with `init -backend=false` then
+`validate`), `tflint`
 (with the terraform and aws rulesets from `.tflint.hcl`) and `checkov`. None of
 them need an AWS credential, so the pipeline is honest about what it can prove.
 
@@ -155,8 +208,9 @@ anonymous rate limit is easy to hit on a shared runner.
 
 ## Roadmap
 
-1. `bootstrap/`: creates the bucket that `modules/s3-bucket` describes, then the
-   OIDC provider and a deploy role trusted only for this repository and branch.
+1. Run `bootstrap/` against a real account, then wire CI to it: `id-token: write`,
+   a `role-to-assume` step, and a `terraform plan` that proves the deploy role's
+   permissions are right. Needs an account this project does not have yet.
 2. `terraform test` with mocked providers, so plan/apply logic is exercised
    without an account.
 3. An application tier module (ALB + ASG or ECS) consuming the network outputs,
