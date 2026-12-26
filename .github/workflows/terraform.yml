@@ -13,6 +13,7 @@ env:
   TF_VERSION: "1.17.3"
   TFLINT_VERSION: "v0.66.0"
   CHECKOV_VERSION: "3.4.15"
+  MOTO_VERSION: "5.2.7"
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "0"
 
@@ -84,11 +85,11 @@ jobs:
           pip install --quiet "checkov==${CHECKOV_VERSION}"
           checkov --directory . --framework terraform --compact --output cli
 
-  # The only job that builds a graph instead of reading the code: LocalStack
-  # stands in for AWS so `terraform plan` runs for real. No account, no
-  # credentials that any account accepts, no spend.
-  plan-localstack:
-    name: plan (${{ matrix.root }}) on LocalStack
+  # The only job that builds a graph instead of reading the code: a local AWS
+  # mock stands in for AWS so `terraform plan` runs for real. No account, no
+  # credentials any account accepts, no spend.
+  plan:
+    name: plan (${{ matrix.root }}) against a local AWS mock
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -101,36 +102,37 @@ jobs:
             nat_gateways: 1
           - root: bootstrap
             nat_gateways: 0
-    services:
-      localstack:
-        # Pinned like every other tool here: a moving tag would turn a red run
-        # into a question about which LocalStack version it was.
-        image: localstack/localstack:2026.12.2
-        ports:
-          - 4566:4566
-        env:
-          SERVICES: sts,iam,s3,ec2,logs
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ env.TF_VERSION }}
 
-      - name: wait for LocalStack
+      - name: start the mock AWS endpoint
         run: |
-          for attempt in $(seq 1 60); do
-            if curl -sf http://localhost:4566/_localstack/health > /dev/null; then
-              echo "LocalStack answered after $((attempt * 2))s"
+          # moto, not LocalStack: since 2026.3.0 the LocalStack image refuses to
+          # start without an auth token tied to an account, so it is no longer a
+          # zero-cost, no-account option. moto needs no account, no token and no
+          # Docker, and it serves the few APIs a plan touches.
+          pip install --quiet "moto[server]==${MOTO_VERSION}"
+          nohup moto_server -p 4566 > /tmp/moto.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl -s -o /dev/null http://localhost:4566/; then
+              echo "the mock endpoint answered after $((attempt * 2))s"
               exit 0
             fi
             sleep 2
           done
-          echo "LocalStack did not answer within 120s. Container logs:"
-          docker logs "${{ job.services.localstack.id }}" || true
+          echo "the mock endpoint did not answer within 60s:"
+          cat /tmp/moto.log
           exit 1
 
-      - name: write the LocalStack override
+      - name: write the local-endpoint override
         working-directory: ${{ matrix.root }}
         run: |
           # Generated here and never committed: *_override.tf is git-ignored on
@@ -138,7 +140,7 @@ jobs:
           # real account. It points the AWS provider at the local endpoint with
           # throwaway credentials, and swaps the S3 backend for local state,
           # because the bucket the backend names does not exist yet.
-          cat > zz_localstack_override.tf <<'HCL'
+          cat > zz_local_override.tf <<'HCL'
           provider "aws" {
             region = var.aws_region
 
@@ -171,6 +173,13 @@ jobs:
       - name: terraform plan
         working-directory: ${{ matrix.root }}
         run: |
+          # The endpoint has to still be there: a dead mock would let a plan
+          # with no API calls pass and prove nothing.
+          curl -s -o /dev/null http://localhost:4566/ || {
+            echo "the mock endpoint is gone:"
+            cat /tmp/moto.log
+            exit 1
+          }
           if [ "${{ matrix.root }}" = "bootstrap" ]; then
             # bootstrap/ has no tfvars file: the bucket name and the repository
             # slug are supplied at run time in a real account too. These are
@@ -206,7 +215,7 @@ jobs:
           [ "$nat" -eq "${{ matrix.nat_gateways }}" ]
 
           {
-            echo "### LocalStack plan: \`${{ matrix.root }}\`"
+            echo "### Plan against the local mock: \`${{ matrix.root }}\`"
             echo ""
             echo "| | |"
             echo "| --- | --- |"
@@ -214,7 +223,7 @@ jobs:
             echo "| resources to destroy | $destroys |"
             echo "| NAT gateways | $nat |"
             echo ""
-            echo '```'
+            echo '\`\`\`'
             echo "$types"
-            echo '```'
+            echo '\`\`\`'
           } >> "$GITHUB_STEP_SUMMARY"
