@@ -83,3 +83,138 @@ jobs:
         run: |
           pip install --quiet "checkov==${CHECKOV_VERSION}"
           checkov --directory . --framework terraform --compact --output cli
+
+  # The only job that builds a graph instead of reading the code: LocalStack
+  # stands in for AWS so `terraform plan` runs for real. No account, no
+  # credentials that any account accepts, no spend.
+  plan-localstack:
+    name: plan (${{ matrix.root }}) on LocalStack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - root: envs/dev
+            nat_gateways: 0
+          - root: envs/prod
+            nat_gateways: 1
+          - root: bootstrap
+            nat_gateways: 0
+    services:
+      localstack:
+        # Pinned like every other tool here: a moving tag would turn a red run
+        # into a question about which LocalStack version it was.
+        image: localstack/localstack:2026.12.2
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: sts,iam,s3,ec2,logs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: wait for LocalStack
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -sf http://localhost:4566/_localstack/health > /dev/null; then
+              echo "LocalStack answered after $((attempt * 2))s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "LocalStack did not answer within 120s. Container logs:"
+          docker logs "${{ job.services.localstack.id }}" || true
+          exit 1
+
+      - name: write the LocalStack override
+        working-directory: ${{ matrix.root }}
+        run: |
+          # Generated here and never committed: *_override.tf is git-ignored on
+          # purpose, because this file must not exist during a run against a
+          # real account. It points the AWS provider at the local endpoint with
+          # throwaway credentials, and swaps the S3 backend for local state,
+          # because the bucket the backend names does not exist yet.
+          cat > zz_localstack_override.tf <<'HCL'
+          provider "aws" {
+            region = var.aws_region
+
+            access_key                  = "test"
+            secret_key                  = "test"
+            skip_credentials_validation = true
+            skip_metadata_api_check     = true
+            skip_requesting_account_id  = true
+            s3_use_path_style           = true
+
+            endpoints {
+              ec2  = "http://localhost:4566"
+              iam  = "http://localhost:4566"
+              kms  = "http://localhost:4566"
+              logs = "http://localhost:4566"
+              s3   = "http://localhost:4566"
+              sts  = "http://localhost:4566"
+            }
+          }
+
+          terraform {
+            backend "local" {}
+          }
+          HCL
+
+      - name: terraform init
+        working-directory: ${{ matrix.root }}
+        run: terraform init -input=false -no-color
+
+      - name: terraform plan
+        working-directory: ${{ matrix.root }}
+        run: |
+          if [ "${{ matrix.root }}" = "bootstrap" ]; then
+            # bootstrap/ has no tfvars file: the bucket name and the repository
+            # slug are supplied at run time in a real account too. These are
+            # placeholders with the right shape, not a bucket that exists.
+            terraform plan -input=false -no-color -out=tfplan \
+              -var 'state_bucket_name=platform-tfstate-000000000000-eu-west-1' \
+              -var 'github_repository=ahmed-default/aws-terraform-foundation'
+          else
+            terraform plan -input=false -no-color -out=tfplan
+          fi
+
+      - name: check the plan's shape
+        working-directory: ${{ matrix.root }}
+        run: |
+          set -euo pipefail
+          terraform show -json tfplan > "$RUNNER_TEMP/plan.json"
+
+          creates=$(jq '[(.resource_changes // [])[] | select(.change.actions == ["create"])] | length' "$RUNNER_TEMP/plan.json")
+          destroys=$(jq '[(.resource_changes // [])[] | select(.change.actions | index("delete"))] | length' "$RUNNER_TEMP/plan.json")
+          nat=$(jq '[(.resource_changes // [])[] | select(.type == "aws_nat_gateway")] | length' "$RUNNER_TEMP/plan.json")
+          types=$(jq -r '[.resource_changes[].type] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' "$RUNNER_TEMP/plan.json")
+
+          echo "creates=$creates destroys=$destroys nat_gateways=$nat"
+          echo "$types"
+
+          # An empty plan would mean the override hid the configuration, and a
+          # destroy would mean this is not a plan built from nothing.
+          [ "$creates" -gt 0 ]
+          [ "$destroys" -eq 0 ]
+
+          # The NAT gateway is the module's one paid switch: prod has it, dev
+          # deliberately does not. A plan that disagrees is a wiring bug.
+          [ "$nat" -eq "${{ matrix.nat_gateways }}" ]
+
+          {
+            echo "### LocalStack plan: \`${{ matrix.root }}\`"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| resources to add | $creates |"
+            echo "| resources to destroy | $destroys |"
+            echo "| NAT gateways | $nat |"
+            echo ""
+            echo '```'
+            echo "$types"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
