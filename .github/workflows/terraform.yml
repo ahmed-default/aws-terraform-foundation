@@ -96,11 +96,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # resources is the exact number the plan must create. It is pinned on
+          # purpose: a change to the tree has to change this number in the same
+          # commit, which is the moment to ask whether the change was meant.
           - root: envs/dev
+            resources: 17
             nat_gateways: 0
           - root: envs/prod
+            resources: 23
             nat_gateways: 1
           - root: bootstrap
+            resources: 10
             nat_gateways: 0
     steps:
       - uses: actions/checkout@v4
@@ -114,57 +120,10 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
 
       - name: start the mock AWS endpoint
-        run: |
-          # moto, not LocalStack: since 2026.3.0 the LocalStack image refuses to
-          # start without an auth token tied to an account, so it is no longer a
-          # zero-cost, no-account option. moto needs no account, no token and no
-          # Docker, and it serves the few APIs a plan touches.
-          pip install --quiet "moto[server]==${MOTO_VERSION}"
-          nohup moto_server -p 4566 > /tmp/moto.log 2>&1 &
-          for attempt in $(seq 1 30); do
-            if curl -s -o /dev/null http://localhost:4566/; then
-              echo "the mock endpoint answered after $((attempt * 2))s"
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "the mock endpoint did not answer within 60s:"
-          cat /tmp/moto.log
-          exit 1
+        run: scripts/start-mock.sh
 
       - name: write the local-endpoint override
-        working-directory: ${{ matrix.root }}
-        run: |
-          # Generated here and never committed: *_override.tf is git-ignored on
-          # purpose, because this file must not exist during a run against a
-          # real account. It points the AWS provider at the local endpoint with
-          # throwaway credentials, and swaps the S3 backend for local state,
-          # because the bucket the backend names does not exist yet.
-          cat > zz_local_override.tf <<'HCL'
-          provider "aws" {
-            region = var.aws_region
-
-            access_key                  = "test"
-            secret_key                  = "test"
-            skip_credentials_validation = true
-            skip_metadata_api_check     = true
-            skip_requesting_account_id  = true
-            s3_use_path_style           = true
-
-            endpoints {
-              ec2  = "http://localhost:4566"
-              iam  = "http://localhost:4566"
-              kms  = "http://localhost:4566"
-              logs = "http://localhost:4566"
-              s3   = "http://localhost:4566"
-              sts  = "http://localhost:4566"
-            }
-          }
-
-          terraform {
-            backend "local" {}
-          }
-          HCL
+        run: scripts/local-override.sh ${{ matrix.root }}
 
       - name: terraform init
         working-directory: ${{ matrix.root }}
@@ -196,34 +155,53 @@ jobs:
         run: |
           set -euo pipefail
           terraform show -json tfplan > "$RUNNER_TEMP/plan.json"
+          "$GITHUB_WORKSPACE/scripts/assert-plan.sh" \
+            "${{ matrix.root }}" \
+            --plan "$RUNNER_TEMP/plan.json" \
+            --resources "${{ matrix.resources }}" \
+            --nat "${{ matrix.nat_gateways }}"
 
-          creates=$(jq '[(.resource_changes // [])[] | select(.change.actions == ["create"])] | length' "$RUNNER_TEMP/plan.json")
-          destroys=$(jq '[(.resource_changes // [])[] | select(.change.actions | index("delete"))] | length' "$RUNNER_TEMP/plan.json")
-          nat=$(jq '[(.resource_changes // [])[] | select(.type == "aws_nat_gateway")] | length' "$RUNNER_TEMP/plan.json")
-          types=$(jq -r '[.resource_changes[].type] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' "$RUNNER_TEMP/plan.json")
+  # The plan job can prove the deploy role is created. It cannot prove who may
+  # assume it: a trust policy, an inline policy and a bucket policy are all
+  # computed during apply, so a plan carries them as "known after apply" and
+  # there is nothing to read. This job applies bootstrap/ to the same mock and
+  # checks the documents the endpoint actually received.
+  bootstrap-mock-apply:
+    name: apply bootstrap to the local mock
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
 
-          echo "creates=$creates destroys=$destroys nat_gateways=$nat"
-          echo "$types"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-          # An empty plan would mean the override hid the configuration, and a
-          # destroy would mean this is not a plan built from nothing.
-          [ "$creates" -gt 0 ]
-          [ "$destroys" -eq 0 ]
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
 
-          # The NAT gateway is the module's one paid switch: prod has it, dev
-          # deliberately does not. A plan that disagrees is a wiring bug.
-          [ "$nat" -eq "${{ matrix.nat_gateways }}" ]
+      - name: start the mock AWS endpoint
+        run: scripts/start-mock.sh
 
-          {
-            echo "### Plan against the local mock: \`${{ matrix.root }}\`"
-            echo ""
-            echo "| | |"
-            echo "| --- | --- |"
-            echo "| resources to add | $creates |"
-            echo "| resources to destroy | $destroys |"
-            echo "| NAT gateways | $nat |"
-            echo ""
-            echo '\`\`\`'
-            echo "$types"
-            echo '\`\`\`'
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: write the local-endpoint override
+        run: scripts/local-override.sh bootstrap
+
+      - name: terraform init
+        working-directory: bootstrap
+        run: terraform init -input=false -no-color
+
+      - name: terraform apply, against the mock only
+        working-directory: bootstrap
+        run: |
+          terraform apply -input=false -no-color -auto-approve \
+            -var 'state_bucket_name=platform-tfstate-000000000000-eu-west-1' \
+            -var 'github_repository=ahmed-default/aws-terraform-foundation'
+
+      - name: check the documents the mock received
+        run: |
+          python3 scripts/assert-bootstrap-applied.py \
+            --endpoint http://localhost:4566 \
+            --bucket platform-tfstate-000000000000-eu-west-1 \
+            --repository ahmed-default/aws-terraform-foundation \
+            --branch main
