@@ -203,11 +203,11 @@ That is the whole local loop without an endpoint: it needs no AWS account, and
 CI uses, the scripts the workflow runs do the same thing by hand:
 
 ```bash
-scripts/start-mock.sh                    # moto on localhost:4566
-scripts/local-override.sh envs/dev       # git-ignored zz_local_override.tf
+bash scripts/start-mock.sh                    # moto on localhost:4566
+bash scripts/local-override.sh envs/dev       # git-ignored zz_local_override.tf
 cd envs/dev && terraform init && terraform plan -out=tfplan
 terraform show -json tfplan > /tmp/plan.json
-cd ../.. && scripts/assert-plan.sh envs/dev \
+cd ../.. && bash scripts/assert-plan.sh envs/dev \
   --plan /tmp/plan.json --resources 17 --nat 0
 ```
 
