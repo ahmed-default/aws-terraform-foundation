@@ -6,7 +6,7 @@ environments from the same network module, remote state with locking, a
 once-per-account `bootstrap/` root that describes the state bucket and the
 GitHub OIDC deploy role, and a CI pipeline that formats, validates, lints,
 security-scans and plans the whole tree against a local AWS endpoint on every
-push.
+push, and then checks what those plans and one mock apply actually say.
 
 **Nothing here has ever been applied to a real AWS account, and there are no AWS
 credentials anywhere in the repo.** That is deliberate: the code is written and
@@ -21,14 +21,14 @@ are not.
 | `tflint` with the AWS ruleset | **Verified locally**, zero findings. |
 | `checkov` security scan | **Runs in CI** on every push (see the badge/run below). |
 | Module wiring, variable validation, outputs | **Verified** by `validate` on the two environment roots and on each module directory. |
-| `modules/s3-bucket` | **Validated, not applied.** It is its own entry in the `validate` matrix, so `terraform validate` checks it on every push, and `tflint` and `checkov` scan it with the rest of the tree. Two checkov checks are skipped on purpose (replication, event notifications) and the reasons are in the module. No bucket exists in any account. |
-| `terraform plan` against LocalStack (CI) | **Runs on every push.** A `plan-localstack` job starts LocalStack, points the AWS provider at it and plans all three roots: dev 17 resources to add, prod 23, `bootstrap/` 10, no destroys in any of them. The job then asserts the shape of each plan: something to create, nothing to destroy, and a NAT gateway in prod but none in dev. |
-| `terraform plan` against real AWS | **Not run.** A plan needs credentials for an AWS account; this project has none. A green LocalStack plan proves the graph computes and that the provider reaches an endpoint, not that AWS accepts the arguments. |
+| `modules/s3-bucket` | **Validated, and created in a mock.** It is its own entry in the `validate` matrix, so `terraform validate` checks it on every push, and `tflint` and `checkov` scan it with the rest of the tree. Two checkov checks are skipped on purpose (replication, event notifications) and the reasons are in the module. The `bootstrap-mock-apply` job then creates the bucket in the local mock and reads the settings back: versioning on, all four public-access switches on, `BucketOwnerEnforced`, default encryption, noncurrent versions kept, and a bucket policy whose only statements are Denys. No bucket exists in any account. |
+| `terraform plan` against a local AWS mock (CI) | **Runs on every push.** A `plan` job starts moto, points the AWS provider at it and plans all three roots: dev 17 resources to add, prod 23, `bootstrap/` 10, no destroys in any of them. The counts are pinned in the job matrix, and `scripts/assert-plan.sh` makes 18 assertions about each plan: every change is a create, the resource and NAT counts are exact, no bucket can be deleted with its objects, every bucket is versioned, public-access-blocked, ACL-free and encrypted, no subnet hands out public IPs, the default security group is empty, flow logs cover all traffic, the OIDC provider is GitHub's for AWS STS with no pinned thumbprint, and the plan contains no IAM user or access key. |
+| `terraform plan` against real AWS | **Not run.** A plan needs credentials for an AWS account; this project has none. A green plan against the mock proves the graph computes and that the provider reaches an endpoint, not that AWS accepts the arguments. |
 | `terraform apply` | **Never run**, on purpose. |
-| Remote state bucket and lock | **Described, not created.** `modules/s3-bucket` describes the bucket and `bootstrap/` creates it from that module; both are validated in CI and no bucket exists in any account. Until one does, the backend blocks carry a placeholder name, and the LocalStack job overrides the backend to local state, so the S3 backend and `use_lockfile` are still unexercised. |
-| `bootstrap/` state bucket | **Validated, not created.** The root calls `modules/s3-bucket`, so the bucket that holds state is the same hardened bucket described above. It is its own entry in the `validate` matrix, and `tflint` and `checkov` scan it with the rest of the tree. No bucket exists in any account. |
-| `bootstrap/` GitHub OIDC provider and deploy role | **Written, never created.** Both are ordinary Terraform resources that validate, lint and scan clean, and neither exists in any account. The trust policy has never been exercised by a real workflow, so "CI can assume this role" is a design, not a fact. |
-| Deploy role permissions | **Designed, never exercised.** The policy is written from the resources the environment roots actually manage today, with the two wildcards the EC2 API forces and `PassRole` narrowed to the flow-log service. Whether it is exactly enough, or exactly too much, is what a first real `plan` decides. |
+| Remote state bucket and lock | **Described, not created.** `modules/s3-bucket` describes the bucket and `bootstrap/` creates it from that module; both are validated in CI and no bucket exists in any account. Until one does, the backend blocks carry a placeholder name, and the mock jobs override the backend to local state, so the S3 backend and `use_lockfile` are still unexercised. |
+| `bootstrap/` state bucket | **Created in the mock, never in AWS.** The root calls `modules/s3-bucket`, so the bucket that holds state is the same hardened bucket described above, and the mock apply reads its settings back the same way. No bucket exists in any account. |
+| `bootstrap/` GitHub OIDC provider and deploy role | **Created in the mock; the rendered documents are checked.** A plan cannot show these: a trust policy is computed during apply, so the plan carries it as "known after apply". The `bootstrap-mock-apply` job applies `bootstrap/` to the mock and reads the result back over the AWS API. `scripts/assert-bootstrap-applied.py` then checks 30 things about what the endpoint received, including the trust policy character for character: one statement, `sts:AssumeRoleWithWebIdentity` only, the provider as the sole principal, `aud` pinned to `sts.amazonaws.com`, and `sub` pinned to `repo:ahmed-default/aws-terraform-foundation:ref:refs/heads/main` with no wildcard. Whether AWS accepts the apply, and whether a real workflow can assume the role, is still unproven: no AWS account has ever seen this code. |
+| Deploy role permissions | **Shape checked, sufficiency not.** The rendered inline policy is checked for what it must not contain: no wildcard action, no `ec2:*`, a `resource "*"` only on statements whose actions are all EC2 calls, every S3 permission inside the state bucket's ARN, and a single `PassRole` carrying `iam:PassedToService = vpc-flow-logs.amazonaws.com`. That is what the document says. Whether the set is exactly enough, or exactly too much, is what a first real `plan` in an account decides. |
 
 The honest summary: this is code that is structurally sound, lint-clean, and
 planned end to end against a mock AWS. It has never touched a real AWS API. A
@@ -48,8 +48,14 @@ planned end to end against a mock AWS. It has never touched a real AWS API. A
 ├── envs/
 │   ├── dev/                dev root module: 2 AZs, no NAT (stays free)
 │   └── prod/               prod root module: 3 AZs, NAT gateway
+├── scripts/                what CI checks once Terraform has run:
+│                           assert-plan.sh (18 assertions about a plan),
+│                           assert-bootstrap-applied.py (30 about what the mock
+│                           received), plus the mock and override helpers both
+│                           jobs share
 ├── .github/workflows/      fmt, validate (roots and modules), tflint, checkov,
-│                           and a LocalStack plan of all three roots
+│                           a plan of all three roots against a mock, and the
+│                           bootstrap apply whose documents are read back
 ├── .tflint.hcl             tflint config (terraform + aws rulesets)
 └── .gitignore
 ```
@@ -193,43 +199,68 @@ tflint --init && tflint --recursive
 ```
 
 That is the whole local loop without an endpoint: it needs no AWS account, and
-`terraform plan` fails without credentials, by design. To plan for real, point
-the provider at LocalStack, which is what CI does:
+`terraform plan` fails without credentials, by design. To plan against the mock
+CI uses, the scripts the workflow runs do the same thing by hand:
 
 ```bash
-docker run -d --name localstack -p 4566:4566 localstack/localstack:2026.12.2
-# in the root you want to plan, write the zz_localstack_override.tf that the
-# plan-localstack job writes (copy it out of the workflow), then:
-cd envs/dev && terraform init && terraform plan
+scripts/start-mock.sh                    # moto on localhost:4566
+scripts/local-override.sh envs/dev       # git-ignored zz_local_override.tf
+cd envs/dev && terraform init && terraform plan -out=tfplan
+terraform show -json tfplan > /tmp/plan.json
+cd ../.. && scripts/assert-plan.sh envs/dev \
+  --plan /tmp/plan.json --resources 17 --nat 0
 ```
+
+`bootstrap/` is the same with its two `-var` values, and
+`python3 scripts/assert-bootstrap-applied.py --help` lists the read-back checks
+that run after the apply. The read-back script refuses to talk to anything but a
+localhost endpoint, so it cannot be pointed at an account by accident.
 
 ## CI
 
-Every push runs five jobs: `fmt` (`terraform fmt -check`), `validate` (one
+Every push runs six jobs: `fmt` (`terraform fmt -check`), `validate` (one
 matrix entry per root and per module: `envs/dev`, `envs/prod`, `bootstrap`,
 `modules/network`, `modules/s3-bucket`, each with `init -backend=false` then
-`validate`), `tflint`
-(with the terraform and aws rulesets from `.tflint.hcl`), `checkov`, and
-`plan-localstack`. None of them need an AWS credential, so the pipeline is
-honest about what it can prove.
+`validate`), `tflint` (with the terraform and aws rulesets from `.tflint.hcl`),
+`checkov`, `plan` and `bootstrap-mock-apply`. None of them need an AWS
+credential, so the pipeline is honest about what it can prove.
 
-`plan-localstack` is the one that builds a graph instead of reading the code. It
-starts `localstack/localstack:2026.12.2` as a service container, waits for its
-health endpoint, and then in each of the three roots writes a git-ignored
-`zz_localstack_override.tf` that points the AWS provider at
-`http://localhost:4566` with throwaway credentials and swaps the S3 backend for
-local state. `terraform init` and `terraform plan` run for real after that: the
-module counts, the `for_each` maps, the `check` block, the conditional NAT
-gateway and every attribute reference get evaluated, which `validate` alone does
-not do. The plan is then inspected: it has to create something, destroy
-nothing, and have a NAT gateway in prod and none in dev.
+`plan` is the first job that builds a graph instead of reading the code. It
+starts moto on port 4566, and then in each of the three roots runs
+`scripts/local-override.sh` to write a git-ignored `zz_local_override.tf` that
+points the AWS provider at `http://localhost:4566` with throwaway credentials
+and swaps the S3 backend for local state. `terraform init` and `terraform plan`
+run for real after that: the module counts, the `for_each` maps, the `check`
+block, the conditional NAT gateway and every attribute reference get evaluated,
+which `validate` alone does not do.
 
-What it still does not prove: that AWS accepts any of it. LocalStack is a mock,
-the credentials are the string `test`, and the state never leaves the runner.
-The `bootstrap/` plan is the only one that calls a real API (STS
+Then `scripts/assert-plan.sh` reads the plan JSON and makes 18 assertions about
+it, one per claim in the table above. Two are counts, pinned in the job matrix
+so that changing the tree means changing the number in the same commit. The rest
+are security defaults: every change is a create, no bucket can be deleted with
+its objects, every bucket is versioned, public-access-blocked, ACL-free and
+encrypted, no subnet hands out public IPs, the default security group is empty,
+flow logs cover all traffic, the OIDC provider is GitHub's with no pinned
+thumbprint, and no IAM user or access key appears anywhere. Each assertion counts
+offending resources, so a failure names what is wrong instead of "assertion
+failed".
+
+`bootstrap-mock-apply` covers the part a plan cannot show. A trust policy, an
+inline policy and a bucket policy are all computed during apply, so the plan
+carries them as "known after apply" and there is nothing to read: the plan job
+can prove the role is created, not who may assume it. So this job applies
+`bootstrap/` to the same mock and `scripts/assert-bootstrap-applied.py` reads
+the documents back over the AWS API, checking 30 things, the trust policy
+character for character among them.
+
+What all of this still does not prove: that AWS accepts any of it. moto is a
+mock, the credentials are the string `test`, and the state never leaves the
+runner. An apply to moto proves the documents render the way the code says, not
+that a real account would accept them, and not that a real workflow can assume
+the role. The `bootstrap/` plan is the only one that calls a real API (STS
 `GetCallerIdentity`, for the `aws_caller_identity` data source), so the endpoint
-wiring is exercised; the dev and prod plans compute locally. And because this
-job overrides the backend, remote state and `use_lockfile` remain described,
+wiring is exercised; the dev and prod plans compute locally. And because these
+jobs override the backend, remote state and `use_lockfile` remain described,
 not run.
 
 The `tflint` job passes the workflow's own `GITHUB_TOKEN` to the tflint steps,
@@ -242,6 +273,7 @@ anonymous rate limit is easy to hit on a shared runner.
    a `role-to-assume` step, and a `terraform plan` that proves the deploy role's
    permissions are right. Needs an account this project does not have yet.
 2. `terraform test` with mocked providers, so apply logic is exercised without
-   an account (the LocalStack job covers the plan).
+   an account (the mock apply covers `bootstrap/`'s documents; the environment
+   roots are planned, not applied).
 3. An application tier module (ALB + ASG or ECS) consuming the network outputs,
    plus least-privilege IAM for it.
