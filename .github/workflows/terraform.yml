@@ -120,10 +120,10 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
 
       - name: start the mock AWS endpoint
-        run: scripts/start-mock.sh
+        run: bash scripts/start-mock.sh
 
       - name: write the local-endpoint override
-        run: scripts/local-override.sh ${{ matrix.root }}
+        run: bash scripts/local-override.sh ${{ matrix.root }}
 
       - name: terraform init
         working-directory: ${{ matrix.root }}
@@ -155,7 +155,7 @@ jobs:
         run: |
           set -euo pipefail
           terraform show -json tfplan > "$RUNNER_TEMP/plan.json"
-          "$GITHUB_WORKSPACE/scripts/assert-plan.sh" \
+          bash "$GITHUB_WORKSPACE/scripts/assert-plan.sh" \
             "${{ matrix.root }}" \
             --plan "$RUNNER_TEMP/plan.json" \
             --resources "${{ matrix.resources }}" \
@@ -182,10 +182,10 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
 
       - name: start the mock AWS endpoint
-        run: scripts/start-mock.sh
+        run: bash scripts/start-mock.sh
 
       - name: write the local-endpoint override
-        run: scripts/local-override.sh bootstrap
+        run: bash scripts/local-override.sh bootstrap
 
       - name: terraform init
         working-directory: bootstrap
