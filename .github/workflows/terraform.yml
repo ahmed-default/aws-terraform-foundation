@@ -54,6 +54,34 @@ jobs:
       - name: terraform validate
         run: terraform validate -no-color
 
+  # `terraform validate` reads the code and `plan` reads a graph. Neither runs
+  # the module's own branches. These tests apply each module against a mocked
+  # provider, which needs no account, no credentials and no endpoint, and cover
+  # the input combinations the two roots never use: flow logs off, three zones
+  # with a NAT gateway, a customer-managed KMS key, an access-log bucket, and
+  # the validation that has to refuse a bad call.
+  test:
+    name: test (${{ matrix.path }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        path:
+          - modules/network
+          - modules/s3-bucket
+    defaults:
+      run:
+        working-directory: ${{ matrix.path }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: terraform init (no backend, no credentials)
+        run: terraform init -backend=false -input=false
+      - name: terraform test
+        run: terraform test -no-color
+
   tflint:
     name: tflint
     runs-on: ubuntu-latest
