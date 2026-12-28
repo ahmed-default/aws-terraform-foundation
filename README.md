@@ -183,7 +183,8 @@ Three things worth knowing about how they are written:
   block that stops comparing the private CIDRs, an availability-zone count that
   accepts one zone, `force_destroy` defaulting to true, a KMS key accepted but
   ignored, one public-access switch off, a retention period that ignores its
-  variable. Twelve mutations, twelve failures.
+  variable, versioning suspended, a VPC with DNS hostnames off. Twelve
+  mutations, twelve failures.
 
 ## bootstrap/: the once-per-account root
 
